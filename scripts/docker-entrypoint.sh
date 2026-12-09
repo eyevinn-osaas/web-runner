@@ -37,6 +37,9 @@ write_commit_info() {
     if git -C "$repo_dir" rev-parse --git-dir >/dev/null 2>&1; then
       local excl
       excl="$(git -C "$repo_dir" rev-parse --git-path info/exclude 2>/dev/null)"
+      # git prints this path relative to the -C directory, not to this script's
+      # cwd (/runner), so make it absolute before touching it.
+      case "$excl" in /*) ;; *) excl="$repo_dir/$excl" ;; esac
       mkdir -p "$(dirname "$excl")"
       grep -qxF '.commit-info.json' "$excl" 2>/dev/null || echo '.commit-info.json' >> "$excl"
     fi
@@ -257,7 +260,56 @@ if [[ ! -z "$GIT_URL" ]]; then
     echo "ensure staging dir is empty"
     rm -rf /usercontent/* /usercontent/.[!.]*
     echo "cloning https://${GIT_HOST_PUBLIC}${GIT_PATH}"
-    run_cancellable git_scrub_stderr git "${GIT_AUTH_ARGS[@]}" clone "https://${GIT_HOST_PUBLIC}${GIT_PATH}" /usercontent/
+    # BEGIN clone-retry
+    # Retry a failed fresh clone with bounded backoff (a transient 5xx or
+    # network error at pod start must not leave the app on the failed page
+    # forever). Auth and not-found failures are permanent: one attempt only.
+    # Returns 0 on success, 1 when the clone failed for good.
+    clone_with_retry() {
+      local waits=(5 10 20 40 60 60) # seconds between attempts (~3 min total)
+      local max_attempts=$(( ${#waits[@]} + 1 ))
+      local attempt=1 rc errfile reason
+      errfile=$(mktemp)
+      while :; do
+        if [ "$attempt" -gt 1 ]; then
+          # A partial clone would make the next attempt fail with "destination path exists"
+          rm -rf /usercontent/* /usercontent/.[!.]*
+        fi
+        : > "$errfile"
+        run_cancellable git_scrub_stderr git "${GIT_AUTH_ARGS[@]}" clone "https://${GIT_HOST_PUBLIC}${GIT_PATH}" /usercontent/ 2>"$errfile"
+        rc=$?
+        if [ $rc -eq 0 ]; then
+          cat "$errfile" >&2
+          rm -f "$errfile"
+          return 0
+        fi
+        # The stderr scrubber is a process substitution: give it a moment to flush
+        run_cancellable sleep 1
+        cat "$errfile" >&2
+        reason=$(tr '\n' ' ' < "$errfile" | cut -c1-200)
+        if grep -qi "expired\|unauthorized\|401\|403\|404\|not found\|could not read Username\|Authentication failed" "$errfile"; then
+          echo "ERROR: clone failed with a permanent error (exit code $rc), not retrying"
+          rm -f "$errfile"
+          return 1
+        fi
+        if [ "$attempt" -ge "$max_attempts" ]; then
+          echo "ERROR: clone failed after $attempt attempt(s) (exit code $rc)"
+          rm -f "$errfile"
+          return 1
+        fi
+        echo "WARNING: clone failed (attempt $attempt/$max_attempts, exit code $rc: $reason) — retrying in ${waits[$((attempt - 1))]}s"
+        run_cancellable sleep "${waits[$((attempt - 1))]}"
+        attempt=$((attempt + 1))
+      done
+    }
+    # END clone-retry
+    if ! clone_with_retry; then
+      echo "Not starting the application: the source could not be cloned."
+      kill $LOADING_PID 2>/dev/null
+      wait $LOADING_PID 2>/dev/null
+      trap - EXIT
+      exec node /runner/loading-server.js error-page.html failed
+    fi
     if [ -n "${GIT_COMMIT_SHA:-}" ]; then
       echo "checking out exact commit: $GIT_COMMIT_SHA"
       run_cancellable git_scrub_stderr git -C /usercontent/ "${GIT_AUTH_ARGS[@]}" fetch origin "$GIT_COMMIT_SHA" 2>/dev/null || true
@@ -299,12 +351,17 @@ if [[ ! -z "$OSC_ACCESS_TOKEN" ]] && [[ ! -z "$CONFIG_SVC" ]]; then
 
   for REFRESH_ATTEMPT in 1 2 3; do
     refresh_out_file=$(mktemp)
+    # The request body is read from a 0600 temp file so the token never
+    # appears in curl's argv (visible in the pod process list).
+    refresh_body_file=$(mktemp)
+    chmod 600 "$refresh_body_file"
+    printf '{"token":"%s"}' "$OSC_ACCESS_TOKEN" > "$refresh_body_file"
     run_cancellable curl -s -w "\n%{http_code}" -X POST \
       "${TOKEN_SVC_URL}/runner-token/refresh" \
       -H "Content-Type: application/json" \
-      -d "{\"token\":\"$OSC_ACCESS_TOKEN\"}" > "$refresh_out_file" 2>/dev/null
+      --data @"$refresh_body_file" > "$refresh_out_file" 2>/dev/null
     REFRESH_BODY=$(cat "$refresh_out_file")
-    rm -f "$refresh_out_file"
+    rm -f "$refresh_out_file" "$refresh_body_file"
     REFRESH_HTTP=$(echo "$REFRESH_BODY" | tail -1)
     REFRESH_JSON=$(echo "$REFRESH_BODY" | head -n -1)
 
@@ -367,13 +424,15 @@ if [[ ! -z "$OSC_ACCESS_TOKEN" ]] && [[ ! -z "$CONFIG_SVC" ]]; then
   while true; do
     config_failed=0
     config_out_file=$(mktemp)
-    run_cancellable timeout 60s npx -y @osaas/cli@latest web config-to-env ${OSC_ENV:+--env "$OSC_ENV"} "$CONFIG_SVC" >"$config_out_file" 2>"$config_err_file"
+    run_cancellable timeout 60s /usr/local/bin/osc web config-to-env ${OSC_ENV:+--env "$OSC_ENV"} "$CONFIG_SVC" >"$config_out_file" 2>"$config_err_file"
     config_exit=$?
     config_env_output=$(cat "$config_out_file")
     rm -f "$config_out_file"
     config_err_output=$(cat "$config_err_file")
     valid_exports=""
-    if [ $config_exit -eq 124 ]; then
+    # busybox timeout returns the command's own status, not 124, so a CLI that
+    # the timeout killed shows up as 143 (128+15) or as a SIGTERM message.
+    if [ $config_exit -eq 124 ] || [ $config_exit -eq 143 ] || echo "$config_err_output" | grep -q "signal SIGTERM"; then
       config_failed=1
       config_fail_reason="config-to-env timed out after 60s"
     elif [ $config_exit -ne 0 ]; then
@@ -406,7 +465,12 @@ if [[ ! -z "$OSC_ACCESS_TOKEN" ]] && [[ ! -z "$CONFIG_SVC" ]]; then
 
   if [ $config_failed -eq 1 ]; then
     echo "[CONFIG] ERROR: Failed to load config from '$CONFIG_SVC' ($config_fail_reason, exit code $config_exit)."
-    echo "[CONFIG] Raw output: $config_env_output $config_err_output"
+    # Never print config_env_output: it carries decrypted secrets as
+    # `export NAME=value` lines. Only stderr is echoed, with export lines and
+    # credential-shaped tokens removed. The raw variables are still used for
+    # the pattern matching below.
+    config_safe_output=$(printf '%s' "$config_err_output" | grep -v '^export ' | sed -r 's/gh[pso]_[A-Za-z0-9]{20,}/[REDACTED]/g; s/([Bb]asic )[A-Za-z0-9+\/=]{8,}/\1[REDACTED]/g' | tr '\n' ' ')
+    echo "[CONFIG] Diagnostic output (stdout withheld, may contain secrets): $config_safe_output"
     if echo "$config_env_output $config_err_output" | grep -qi "expired\|unauthorized\|401"; then
       echo "[CONFIG] Action required: Your OSC_ACCESS_TOKEN may have expired."
       echo "[CONFIG] Use the 'refresh-app-config' MCP tool to issue a fresh token."

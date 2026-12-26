@@ -9,7 +9,7 @@ Docker container that clones a GitHub repository containing a NodeJS web applica
 
 Run this service in the cloud with a single click.
 
-[![Badge OSC](https://img.shields.io/badge/Try%20it%20out!-1E3A8A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPGNpcmNsZSBjeD0iMTIiIGN5PSIxMiIgcj0iMTIiIGZpbGw9InVybCgjcGFpbnQwX2xpbmVhcl8yODIxXzMxNjcyKSIvPgo8Y2lyY2xlIGN4PSIxMiIgY3k9IjEyIiByPSI3IiBzdHJva2U9ImJsYWNrIiBzdHJva2Utd2lkdGg9IjIiLz4KPGRlZnM+CjxsaW5lYXJHcmFkaWVudCBpZD0icGFpbnQwX2xpbmVhcl8yODIxXzMxNjcyIiB4MT0iMTIiIHkxPSIwIiB4Mj0iMTIiIHkyPSIyNCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgo8c3RvcCBzdG9wLWNvbG9yPSIjQzE4M0ZGIi8+CjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzREQzlGRiIvPgo8L2xpbmVhckdyYWRpZW50Pgo8L2RlZnM+Cjwvc3ZnPgo=)](https://app.osaas.io/browse/eyevinn-web-runner)
+[![Badge OSC](https://img.shields.io/badge/Try%20it%20out!-1E3A8A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPGNpcmNsZSBjeD0iMTIiIGN5PSIxMiIgcj0iMTIiIGZpbGw9InVybCgjcGFpbnQwX2xpbmVhcl8yODIxXzMxNjcyKSIvPgo8Y2lyY2xlIGN4PSIxMiIgY3k9IjEyIiByPSI3IiBzdHJva2U9ImJsYWNrIiBzdHJva2Utd2lkdGg9IjIiLz4KPGRlZnM+CjxsaW5lYXJHcmFkaWVudCBpZD0icGFpbnQwX2xpbmVhcl8yODIxXzMxNjcyIiB4MT0iMTIiIHkxPSIwIiB4Mj0iMTIiIHkyPSIyNCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgo8c3RvcCBzdG9wLWNvbG9yPSIjQzE4M0ZGIi8+CjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzREQzlGRiIvPgo8L2xpbmVhckdyYWRpZW50Pgo8L2RlZnM+Cjwvc3ZnPgo=)](https://www.liivo.ai/service/eyevinn-web-runner.html)
 
 </div>
 
@@ -36,6 +36,8 @@ Run container providing a GitHub url and token:
 
 The web application is now available at http://localhost:8080
 
+To run a branch or tag other than the default one, add it as a URL fragment: `SOURCE_URL=https://github.com/<org>/<repo>#<branch-or-tag>`. To run an exact commit, set `GIT_COMMIT_SHA`, which takes precedence over the fragment. If the requested branch, tag or commit cannot be checked out, nothing is installed or started: the log has an `ERROR` line naming it, `/healthz` answers 500 `{"status":"build-failed"}` and other paths answer 503 with the error page.
+
 ### Source code on S3 bucket
 
 Source code can be packaged into a zip file and uploaded to an S3 bucket. To create the zip file go to the projects directory and run.
@@ -57,12 +59,17 @@ Copy this file to the S3 bucket and then run container providing S3 URL and acce
 
 The web application is now available at http://localhost:8080
 
+### Source directory
+
+With a git URL or a `.zip` file on S3, every container start empties the source directory and fetches the source again, so files the app writes there do not survive a restart.
+
 ## Environment Variables
 
 | Variable | Required | Description |
 |---|---|---|
 | `GITHUB_URL` | Yes* | HTTPS URL to the GitHub repository to clone. Deprecated alias for `SOURCE_URL`. |
 | `SOURCE_URL` | Yes* | URL to the source code. Accepts HTTPS git URLs (any host) or `s3://bucket/path.zip`. |
+| `GIT_COMMIT_SHA` | No | Exact commit to check out. The start fails if it cannot be checked out. |
 | `GIT_TOKEN` | No | Personal access token for cloning private repositories. Preferred over `GITHUB_TOKEN`. |
 | `GITHUB_TOKEN` | No | Alias for `GIT_TOKEN` (kept for backward compatibility). |
 | `OSC_ACCESS_TOKEN` | No | Service access token issued by Eyevinn OSC. Required when `CONFIG_SVC` is set to load environment variables from the Application Config Service. |
@@ -114,6 +121,27 @@ The container defaults to Node.js 24 and `npm`, but honors two standard fields i
 
 - **`engines.node`** — if the declared major version differs from the image default, the container switches to a bundled alternate Node major (18, 20, or 22) before installing and building. If the requested major isn't bundled, or the field can't be parsed, the image default is used.
 - **`packageManager`** (the [Corepack](https://nodejs.org/api/corepack.html) field, e.g. `"pnpm@9.12.0"` or `"yarn@4.5.0"`) — when present, `pnpm` or `yarn` is used for install/build/start instead of `npm`. When absent, behavior is unchanged: `npm install --include=dev` and `npm run build`/`build:app` as before.
+
+### Public commit information
+
+The runner records the deployed commit in `/usercontent/.commit-info.json`, and publishes a copy in two places that need no authentication: `GET /__osc/commit-info` while the loading or error page is served, and `public/__osc/commit-info.json` in the app directory after a successful build.
+
+What the public route and file return depends on how the source was cloned:
+
+- **Without a credential**: `sha`, `shortSha`, `message`, `author`, `date` and `recentCommits`.
+- **With a credential** (`GIT_TOKEN` or `GITHUB_TOKEN` set, or credentials in `SOURCE_URL`): only `sha` and `shortSha`. This applies to a public repository cloned with a token too.
+
+To publish the full information for a source cloned with a credential, opt in from the app's `package.json` (the one in the `SUB_PATH` directory if `SUB_PATH` is set, otherwise the repository root):
+
+```json
+{
+  "osc": {
+    "publicCommitInfo": true
+  }
+}
+```
+
+The file `/usercontent/.commit-info.json` always holds the full information.
 
 ### Signal handling / graceful shutdown
 

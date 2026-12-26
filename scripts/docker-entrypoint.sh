@@ -46,6 +46,27 @@ write_commit_info() {
   fi
 }
 
+# True if package.json in directory $1 has "osc": {"publicCommitInfo": true}.
+public_commit_info_opted_in() {
+  local pkg="$1/package.json"
+  [ -f "$pkg" ] && [ ! -L "$pkg" ] && jq -e '.osc.publicCommitInfo == true' "$pkg" >/dev/null 2>&1
+}
+
+# Write the public copy of the commit info ($1) for the app in directory $2.
+# A source cloned with a credential publishes only the hashes unless it opts in.
+publish_commit_info() {
+  local src="$1" work_dir="$2"
+  local dest="$work_dir/public/__osc/commit-info.json"
+  [ -f "$src" ] || return 0
+  mkdir -p "$work_dir/public/__osc"
+  if [ "$OSC_COMMIT_INFO_VISIBILITY" = "full" ] || public_commit_info_opted_in "$work_dir"; then
+    cp "$src" "$dest"
+  else
+    rm -f "$dest"
+    jq '{sha,shortSha}' "$src" > "$dest" || rm -f "$dest"
+  fi
+}
+
 if [ -z "$SOURCE_URL" ] && [ -z "$GITHUB_URL" ]; then
   echo "SOURCE_URL or GITHUB_URL must be set. Exiting."
   exit 1
@@ -65,11 +86,43 @@ fi
 # Prefer GIT_TOKEN; fall back to GITHUB_TOKEN for backward compatibility
 TOKEN="${GIT_TOKEN:-$GITHUB_TOKEN}"
 
+# A source cloned with a credential (token, or user info in the URL) is treated
+# as private. Decided here, before the config service exports anything.
+SOURCE_AUTHORITY="${SOURCE_URL#*://}"
+SOURCE_AUTHORITY="${SOURCE_AUTHORITY%%/*}"
+OSC_COMMIT_INFO_VISIBILITY="full"
+if [[ -n "$TOKEN" ]] || [[ "$SOURCE_URL" =~ ^https?:// && "$SOURCE_AUTHORITY" == *@* ]]; then
+  OSC_COMMIT_INFO_VISIBILITY="hashes"
+fi
+
 if [[ ! -z "$SOURCE_URL" ]] && [[ "$SOURCE_URL" =~ ^https?:// ]]; then
   GIT_URL="$SOURCE_URL"
 elif [[ ! -z "$SOURCE_URL" ]] && [[ "$SOURCE_URL" =~ ^s3://.*$ ]]; then
   S3_URL="$SOURCE_URL"
 fi
+
+# Remove anything credential-shaped from a requested ref before it is logged.
+redact_ref() {
+  printf '%s' "$1" | sed -r 's/gh[pso]_[A-Za-z0-9]{20,}/[REDACTED]/g; s#://[^/]*@#://[REDACTED]@#g'
+}
+
+# Serve the failed page instead of installing, building or starting anything.
+fail_source() {
+  echo "Not starting the application: $1"
+  kill $LOADING_PID 2>/dev/null
+  wait $LOADING_PID 2>/dev/null
+  trap - EXIT
+  OSC_COMMIT_INFO_VISIBILITY="$OSC_COMMIT_INFO_VISIBILITY" exec node /runner/loading-server.js error-page.html failed
+}
+
+# Empty the source directory, repository metadata included, so that nothing
+# from an earlier start is installed, built or run. Fails if anything is left.
+# Deletes with rm only: tests/test-entrypoint-clone-retry.sh stubs it.
+empty_source_dir() {
+  local left
+  run_cancellable rm -rf /usercontent/* /usercontent/.[!.]* /usercontent/..?*
+  left=$(ls -A /usercontent/) && [ -z "$left" ]
+}
 
 # BEGIN signal-handling
 # Graceful shutdown (Eyevinn/osaas-deploy-manager#1969).
@@ -89,6 +142,24 @@ CHILD_PID=""
 APP_PID=""
 LOADING_PID=""
 SIGNALLED_PIDS=" "
+# PATH as the container started, before any configuration is loaded.
+readonly OSC_RUNNER_STARTUP_PATH="$PATH"
+
+# Once the app is started, the commands this script runs must not take their
+# environment or working directory from the app. Removes the export attribute
+# from every variable (the script keeps the values), then exports only what the
+# runner's own commands need: the startup PATH, and PORT and SUB_PATH for the
+# loading server. Shell builtins only.
+reset_runner_environment() {
+  local osc_name
+  unset IFS
+  for osc_name in $(compgen -e); do
+    export -n "$osc_name"
+  done
+  PATH="$OSC_RUNNER_STARTUP_PATH"
+  export PATH PORT SUB_PATH
+  cd /runner 2>/dev/null || cd /
+}
 
 # Run a command as a background job so a pending SIGTERM/SIGINT trap fires at
 # once. Returns the command's exit status.
@@ -138,6 +209,7 @@ signal_app_leaves() {
 on_term() {
   SHUTDOWN=1
   if [ -n "$APP_PID" ]; then
+    reset_runner_environment
     # Application is running: forward and let the main loop wait for it.
     signal_app_leaves
     return 0
@@ -151,7 +223,15 @@ on_term() {
 
 trap on_term TERM INT
 
-node /runner/loading-server.js &
+# Readiness marker for the slot probe (contract with osaas-deploy-manager#2632).
+# Present only while the app itself accepts connections on 8080: never while
+# the loading page or error page is served. Start without a stale one.
+# The path is the runner's own: a reserved, read-only name that loaded
+# configuration cannot redirect.
+readonly OSC_RUNNER_READY_MARKER=/tmp/.osc-app-ready
+rm -f "$OSC_RUNNER_READY_MARKER"
+
+OSC_COMMIT_INFO_VISIBILITY="$OSC_COMMIT_INFO_VISIBILITY" node /runner/loading-server.js &
 LOADING_PID=$!
 trap 'kill $LOADING_PID 2>/dev/null; wait $LOADING_PID 2>/dev/null' EXIT
 
@@ -224,104 +304,84 @@ if [[ ! -z "$GIT_URL" ]]; then
 
   git config --global --add safe.directory /usercontent
 
-  if [ -d "/usercontent/.git" ]; then
-    echo "existing repo found, fetching updates"
-    # Auth travels via GIT_AUTH_ARGS (an HTTP header) rather than an
-    # embedded-credential remote URL, so there is nothing to inject into
-    # origin before fetching and nothing to scrub out afterward. Normalize
-    # origin to the credential-free URL regardless, in case this PVC's
-    # .git/config predates this fix and still has a credentialed origin.
-    git -C /usercontent/ remote set-url origin "https://${GIT_HOST_PUBLIC}${GIT_PATH}"
-    run_cancellable git_scrub_stderr git -C /usercontent/ "${GIT_AUTH_ARGS[@]}" fetch origin
-    if [ -n "${GIT_COMMIT_SHA:-}" ]; then
-      echo "checking out exact commit: $GIT_COMMIT_SHA"
-      run_cancellable git_scrub_stderr git -C /usercontent/ "${GIT_AUTH_ARGS[@]}" fetch origin "$GIT_COMMIT_SHA" 2>/dev/null || true
-      git -C /usercontent/ checkout --detach "$GIT_COMMIT_SHA"
-    elif [[ ! -z "$branch" ]]; then
-      echo "resetting to origin/$branch"
-      git -C /usercontent/ checkout "$branch" 2>/dev/null || true
-      git -C /usercontent/ reset --hard "origin/$branch"
-    else
-      # Detect default branch
-      default_branch=$(git -C /usercontent/ symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's@^refs/remotes/origin/@@')
-      if [ -z "$default_branch" ]; then
-        default_branch="main"
-      fi
-      echo "resetting to origin/$default_branch"
-      git -C /usercontent/ reset --hard "origin/$default_branch"
-    fi
-    echo "cleaning untracked files (preserving node_modules and .next)"
-    git -C /usercontent/ clean -fd --exclude=node_modules --exclude=.next
-    write_commit_info /usercontent
-  else
-    # Fresh clone — the URL is always credential-free; auth (if any) travels
-    # via GIT_AUTH_ARGS, so origin is never set with embedded credentials in
-    # the first place and there is nothing to scrub after cloning.
-    echo "ensure staging dir is empty"
-    rm -rf /usercontent/* /usercontent/.[!.]*
-    echo "cloning https://${GIT_HOST_PUBLIC}${GIT_PATH}"
-    # BEGIN clone-retry
-    # Retry a failed fresh clone with bounded backoff (a transient 5xx or
-    # network error at pod start must not leave the app on the failed page
-    # forever). Auth and not-found failures are permanent: one attempt only.
-    # Returns 0 on success, 1 when the clone failed for good.
-    clone_with_retry() {
-      local waits=(5 10 20 40 60 60) # seconds between attempts (~3 min total)
-      local max_attempts=$(( ${#waits[@]} + 1 ))
-      local attempt=1 rc errfile reason
-      errfile=$(mktemp)
-      while :; do
-        if [ "$attempt" -gt 1 ]; then
-          # A partial clone would make the next attempt fail with "destination path exists"
-          rm -rf /usercontent/* /usercontent/.[!.]*
-        fi
-        : > "$errfile"
-        run_cancellable git_scrub_stderr git "${GIT_AUTH_ARGS[@]}" clone "https://${GIT_HOST_PUBLIC}${GIT_PATH}" /usercontent/ 2>"$errfile"
-        rc=$?
-        if [ $rc -eq 0 ]; then
-          cat "$errfile" >&2
-          rm -f "$errfile"
-          return 0
-        fi
-        # The stderr scrubber is a process substitution: give it a moment to flush
-        run_cancellable sleep 1
-        cat "$errfile" >&2
-        reason=$(tr '\n' ' ' < "$errfile" | cut -c1-200)
-        if grep -qi "expired\|unauthorized\|401\|403\|404\|not found\|could not read Username\|Authentication failed" "$errfile"; then
-          echo "ERROR: clone failed with a permanent error (exit code $rc), not retrying"
-          rm -f "$errfile"
-          return 1
-        fi
-        if [ "$attempt" -ge "$max_attempts" ]; then
-          echo "ERROR: clone failed after $attempt attempt(s) (exit code $rc)"
-          rm -f "$errfile"
-          return 1
-        fi
-        echo "WARNING: clone failed (attempt $attempt/$max_attempts, exit code $rc: $reason) — retrying in ${waits[$((attempt - 1))]}s"
-        run_cancellable sleep "${waits[$((attempt - 1))]}"
-        attempt=$((attempt + 1))
-      done
-    }
-    # END clone-retry
-    if ! clone_with_retry; then
-      echo "Not starting the application: the source could not be cloned."
-      kill $LOADING_PID 2>/dev/null
-      wait $LOADING_PID 2>/dev/null
-      trap - EXIT
-      exec node /runner/loading-server.js error-page.html failed
-    fi
-    if [ -n "${GIT_COMMIT_SHA:-}" ]; then
-      echo "checking out exact commit: $GIT_COMMIT_SHA"
-      run_cancellable git_scrub_stderr git -C /usercontent/ "${GIT_AUTH_ARGS[@]}" fetch origin "$GIT_COMMIT_SHA" 2>/dev/null || true
-      git -C /usercontent/ checkout --detach "$GIT_COMMIT_SHA"
-    elif [[ ! -z "$branch" ]]; then
-      echo "checking out branch: $branch"
-      git -C /usercontent/ checkout "$branch"
-    fi
-    write_commit_info /usercontent
+  # Every start clones into an empty directory. The URL is always
+  # credential-free; auth (if any) travels
+  # via GIT_AUTH_ARGS, so origin is never set with embedded credentials in
+  # the first place and there is nothing to scrub after cloning.
+  echo "ensure staging dir is empty"
+  if ! empty_source_dir; then
+    fail_source "the source directory could not be emptied."
   fi
+  echo "cloning https://${GIT_HOST_PUBLIC}${GIT_PATH}"
+  # BEGIN clone-retry
+  # Retry a failed fresh clone with bounded backoff (a transient 5xx or
+  # network error at pod start must not leave the app on the failed page
+  # forever). Auth and not-found failures are permanent: one attempt only.
+  # Returns 0 on success, 1 when the clone failed for good.
+  clone_with_retry() {
+    local waits=(5 10 20 40 60 60) # seconds between attempts (~3 min total)
+    local max_attempts=$(( ${#waits[@]} + 1 ))
+    local attempt=1 rc errfile reason
+    errfile=$(mktemp)
+    while :; do
+      if [ "$attempt" -gt 1 ]; then
+        # A partial clone would make the next attempt fail with "destination path exists"
+        rm -rf /usercontent/* /usercontent/.[!.]* /usercontent/..?*
+      fi
+      : > "$errfile"
+      run_cancellable git_scrub_stderr git "${GIT_AUTH_ARGS[@]}" clone "https://${GIT_HOST_PUBLIC}${GIT_PATH}" /usercontent/ 2>"$errfile"
+      rc=$?
+      if [ $rc -eq 0 ]; then
+        cat "$errfile" >&2
+        rm -f "$errfile"
+        return 0
+      fi
+      # The stderr scrubber is a process substitution: give it a moment to flush
+      run_cancellable sleep 1
+      cat "$errfile" >&2
+      reason=$(tr '\n' ' ' < "$errfile" | cut -c1-200)
+      if grep -qi "expired\|unauthorized\|401\|403\|404\|not found\|could not read Username\|Authentication failed" "$errfile"; then
+        echo "ERROR: clone failed with a permanent error (exit code $rc), not retrying"
+        rm -f "$errfile"
+        return 1
+      fi
+      if [ "$attempt" -ge "$max_attempts" ]; then
+        echo "ERROR: clone failed after $attempt attempt(s) (exit code $rc)"
+        rm -f "$errfile"
+        return 1
+      fi
+      echo "WARNING: clone failed (attempt $attempt/$max_attempts, exit code $rc: $reason) — retrying in ${waits[$((attempt - 1))]}s"
+      run_cancellable sleep "${waits[$((attempt - 1))]}"
+      attempt=$((attempt + 1))
+    done
+  }
+  # END clone-retry
+  if ! clone_with_retry; then
+    echo "Not starting the application: the source could not be cloned."
+    kill $LOADING_PID 2>/dev/null
+    wait $LOADING_PID 2>/dev/null
+    trap - EXIT
+    OSC_COMMIT_INFO_VISIBILITY="$OSC_COMMIT_INFO_VISIBILITY" exec node /runner/loading-server.js error-page.html failed
+  fi
+  if [ -n "${GIT_COMMIT_SHA:-}" ]; then
+    echo "checking out exact commit: $GIT_COMMIT_SHA"
+    run_cancellable git_scrub_stderr git -C /usercontent/ "${GIT_AUTH_ARGS[@]}" fetch origin "$GIT_COMMIT_SHA" 2>/dev/null || true
+    git_scrub_stderr git -C /usercontent/ checkout --detach "$GIT_COMMIT_SHA" -- ||
+      fail_source "ERROR: could not check out the requested commit '$(redact_ref "$GIT_COMMIT_SHA")': see the git error above. Check that the commit exists in the repository."
+  elif [[ ! -z "$branch" ]]; then
+    echo "checking out branch: $(redact_ref "$branch")"
+    # The trailing -- makes git read the value as a ref, never as a file path
+    git_scrub_stderr git -C /usercontent/ checkout "$branch" -- ||
+      fail_source "ERROR: could not check out the requested branch or tag '$(redact_ref "$branch")': see the git error above. Check that it exists in the repository."
+  fi
+  write_commit_info /usercontent
 elif [[ ! -z "$S3_URL" ]]; then
   if [[ "$S3_URL" =~ ^.*\.zip$ ]]; then
+    echo "ensure staging dir is empty"
+    if ! empty_source_dir; then
+      fail_source "the source directory could not be emptied."
+    fi
+    rm -f /usercontent.zip
     echo "downloading $S3_URL"
     if [[ ! -z "$S3_ENDPOINT_URL" ]]; then
       echo "using S3 endpoint URL: $S3_ENDPOINT_URL"
@@ -329,8 +389,14 @@ elif [[ ! -z "$S3_URL" ]]; then
     else
       run_cancellable aws s3 cp "$S3_URL" /usercontent.zip
     fi
+    if [ $? -ne 0 ]; then
+      fail_source "the source could not be downloaded."
+    fi
     echo "unzipping /usercontent.zip"
-    run_cancellable unzip -q /usercontent.zip -d /usercontent/ && rm -f /usercontent.zip
+    if ! run_cancellable unzip -q /usercontent.zip -d /usercontent/; then
+      fail_source "the source could not be unpacked."
+    fi
+    rm -f /usercontent.zip
     # Remove any node_modules directory if it exists
     rm -rf /usercontent/node_modules
   fi
@@ -419,8 +485,14 @@ if [[ ! -z "$OSC_ACCESS_TOKEN" ]] && [[ ! -z "$CONFIG_SVC" ]]; then
   config_err_file=$(mktemp)
   config_failed=0
   config_fail_reason=""
+  # Bounded retry (Eyevinn/web-runner#85, decision A4): at most 7 attempts,
+  # waits 5 10 20 40 60 (the last repeats), 240 s wall-clock cap from the first
+  # attempt. Wall clock comes from `date +%s`, not $SECONDS.
+  config_waits=(5 10 20 40 60 60)
+  config_max_attempts=7
+  config_window_secs=240
   config_attempt=1
-  config_max_attempts=3
+  config_start=$(date +%s)
   while true; do
     config_failed=0
     config_out_file=$(mktemp)
@@ -457,9 +529,14 @@ if [[ ! -z "$OSC_ACCESS_TOKEN" ]] && [[ ! -z "$CONFIG_SVC" ]]; then
     if [ $config_attempt -ge $config_max_attempts ]; then
       break
     fi
-    echo "[CONFIG] WARNING: Failed to load config (attempt $config_attempt/$config_max_attempts: $config_fail_reason) — retrying in 3s"
+    config_wait=${config_waits[$((config_attempt - 1))]}
+    config_elapsed=$(( $(date +%s) - config_start ))
+    if [ $((config_elapsed + config_wait)) -ge $config_window_secs ]; then
+      break
+    fi
+    echo "[CONFIG] WARNING: Failed to load config (attempt $config_attempt/$config_max_attempts: $config_fail_reason) — retrying in ${config_wait}s"
     config_attempt=$((config_attempt + 1))
-    run_cancellable sleep 3
+    run_cancellable sleep "$config_wait"
   done
   rm -f "$config_err_file"
 
@@ -479,7 +556,7 @@ if [[ ! -z "$OSC_ACCESS_TOKEN" ]] && [[ ! -z "$CONFIG_SVC" ]]; then
     kill $LOADING_PID 2>/dev/null
     wait $LOADING_PID 2>/dev/null
     trap - EXIT
-    exec node /runner/loading-server.js error-page.html failed
+    OSC_COMMIT_INFO_VISIBILITY="$OSC_COMMIT_INFO_VISIBILITY" exec node /runner/loading-server.js error-page.html failed
   fi
 
   if [ -n "$valid_exports" ]; then
@@ -530,7 +607,7 @@ fi
 # engines.node / packageManager detection
 #
 # Both fields live in the deployed app's package.json ($WORK_DIR/package.json)
-# and must be resolved before any cache-restore or install step below, since
+# and must be resolved before the install step below, since
 # they determine which Node binary and which package manager to use.
 #
 # When package.json has neither field (the overwhelming majority of existing
@@ -592,45 +669,20 @@ if [ -f "$PKG_JSON" ]; then
   fi
 fi
 
-# Set up cache directories on persistent volume if available
-if [ -w "/data" ]; then
-  mkdir -p /data/node_modules /data/next-cache
-  # Ensure the node user owns PVC cache directories to prevent EACCES at runtime
-  chown -R node:node /data/next-cache 2>/dev/null || true
-  chown -R node:node /data/node_modules 2>/dev/null || true
-
-  # Set up .next/cache symlink (next build follows symlinks correctly)
-  mkdir -p "$WORK_DIR/.next"
-  if [ ! -L "$WORK_DIR/.next/cache" ]; then
-    rm -rf "$WORK_DIR/.next/cache"
-    ln -s /data/next-cache "$WORK_DIR/.next/cache"
-  fi
+# Earlier runner versions linked .next/cache into /data. The source directory can
+# outlive the container, so drop that link and let the build create a real
+# directory. readlink only reads the link itself.
+if [ -L "$WORK_DIR/.next/cache" ] && [ "$(readlink "$WORK_DIR/.next/cache")" = "/data/next-cache" ]; then
+  rm -f "$WORK_DIR/.next/cache"
 fi
 
-# Check if install can be skipped (lockfile unchanged + cached node_modules).
-# The lockfile checked depends on the detected package manager, and the
-# cache key includes the package manager name — otherwise a node_modules
-# cached under one manager could be silently restored into a project now
-# using a different one (e.g. an npm-installed node_modules over a pnpm
-# project), or the cache would simply never hit for non-npm projects.
+# The lockfile the install step looks for depends on the detected package
+# manager. Every start installs: nothing is restored from an earlier one.
 LOCKFILE_NAME="package-lock.json"
 case "$PM_NAME" in
   pnpm) LOCKFILE_NAME="pnpm-lock.yaml" ;;
   yarn) LOCKFILE_NAME="yarn.lock" ;;
 esac
-
-LOCKFILE_HASH=""
-if [ -f "$WORK_DIR/$LOCKFILE_NAME" ]; then
-  LOCKFILE_HASH=$(sha256sum "$WORK_DIR/$LOCKFILE_NAME" | cut -d' ' -f1)
-fi
-CACHE_KEY=""
-if [ -n "$LOCKFILE_HASH" ]; then
-  CACHE_KEY="$PM_NAME:$LOCKFILE_HASH"
-fi
-CACHED_KEY=""
-if [ -f "/data/.lockfile-hash" ]; then
-  CACHED_KEY=$(cat /data/.lockfile-hash)
-fi
 
 cd "$WORK_DIR"
 # Global husky install is unrelated to the app's own package manager choice
@@ -638,60 +690,40 @@ cd "$WORK_DIR"
 # so it always uses npm regardless of the detected packageManager.
 run_cancellable npm install -g husky 2>/dev/null || true
 
-# Restore node_modules from PVC cache if lockfile+package-manager unchanged.
-# Note: we do NOT symlink node_modules because npm's reify step removes
-# symlinks ("Removing non-directory") and creates a real directory,
-# defeating the cache. Instead we copy from the PVC backup.
-if [ -w "/data" ] && [ "$(ls -A /data/node_modules 2>/dev/null)" ] && [ -n "$CACHE_KEY" ] && [ "$CACHE_KEY" = "$CACHED_KEY" ]; then
-  echo "$LOCKFILE_NAME unchanged (package manager: $PM_NAME), restoring node_modules from cache"
-  rm -rf "$WORK_DIR/node_modules"
-  run_cancellable cp -a /data/node_modules "$WORK_DIR/node_modules"
-else
-  case "$PM_NAME" in
-    pnpm)
+case "$PM_NAME" in
+  pnpm)
+    if [ -f "$WORK_DIR/$LOCKFILE_NAME" ]; then
+      echo "running pnpm install --frozen-lockfile"
+      run_cancellable pnpm install --frozen-lockfile
+    else
+      echo "running pnpm install (no lockfile present)"
+      run_cancellable pnpm install
+    fi
+    ;;
+  yarn)
+    if [[ "$PM_VERSION" == 1.* ]]; then
       if [ -f "$WORK_DIR/$LOCKFILE_NAME" ]; then
-        echo "running pnpm install --frozen-lockfile"
-        run_cancellable pnpm install --frozen-lockfile
+        echo "running yarn install --frozen-lockfile (yarn classic)"
+        run_cancellable yarn install --frozen-lockfile
       else
-        echo "running pnpm install (no lockfile present)"
-        run_cancellable pnpm install
+        echo "running yarn install (yarn classic, no lockfile present)"
+        run_cancellable yarn install
       fi
-      ;;
-    yarn)
-      if [[ "$PM_VERSION" == 1.* ]]; then
-        if [ -f "$WORK_DIR/$LOCKFILE_NAME" ]; then
-          echo "running yarn install --frozen-lockfile (yarn classic)"
-          run_cancellable yarn install --frozen-lockfile
-        else
-          echo "running yarn install (yarn classic, no lockfile present)"
-          run_cancellable yarn install
-        fi
+    else
+      if [ -f "$WORK_DIR/$LOCKFILE_NAME" ]; then
+        echo "running yarn install --immutable (yarn berry)"
+        run_cancellable yarn install --immutable
       else
-        if [ -f "$WORK_DIR/$LOCKFILE_NAME" ]; then
-          echo "running yarn install --immutable (yarn berry)"
-          run_cancellable yarn install --immutable
-        else
-          echo "running yarn install (yarn berry, no lockfile present)"
-          run_cancellable yarn install
-        fi
+        echo "running yarn install (yarn berry, no lockfile present)"
+        run_cancellable yarn install
       fi
-      ;;
-    *)
-      echo "running npm install"
-      run_cancellable npm install --include=dev
-      ;;
-  esac
-  # Cache node_modules and the lockfile+package-manager key to PVC. Guarded
-  # with -d since a Yarn Berry project using PnP (no node_modules directory)
-  # has nothing to cache — that's a documented limitation, not a bug: the
-  # install just always runs fresh for PnP projects.
-  if [ -n "$CACHE_KEY" ] && [ -w "/data" ] && [ -d "$WORK_DIR/node_modules" ]; then
-    echo "$CACHE_KEY" > /data/.lockfile-hash
-    echo "caching node_modules to PVC"
-    rm -rf /data/node_modules
-    run_cancellable cp -a "$WORK_DIR/node_modules" /data/node_modules
-  fi
-fi
+    fi
+    ;;
+  *)
+    echo "running npm install"
+    run_cancellable npm install --include=dev
+    ;;
+esac
 
 BUILD_EXIT=0
 if has_script build; then
@@ -708,10 +740,7 @@ if [ $BUILD_EXIT -eq 0 ]; then
   mkdir -p "$WORK_DIR/public"
   echo "OK" > "$WORK_DIR/public/healthz"
   # Make commit info available via static file serving (e.g. Next.js public dir)
-  if [ -f "/usercontent/.commit-info.json" ]; then
-    mkdir -p "$WORK_DIR/public/__osc"
-    cp /usercontent/.commit-info.json "$WORK_DIR/public/__osc/commit-info.json"
-  fi
+  publish_commit_info /usercontent/.commit-info.json "$WORK_DIR"
 fi
 
 chown node:node -R /usercontent/
@@ -722,7 +751,7 @@ trap - EXIT
 
 if [ $BUILD_EXIT -ne 0 ]; then
   echo "Build failed with exit code $BUILD_EXIT"
-  exec node /runner/loading-server.js error-page.html failed
+  OSC_COMMIT_INFO_VISIBILITY="$OSC_COMMIT_INFO_VISIBILITY" exec node /runner/loading-server.js error-page.html failed
 fi
 
 # The Docker image's CMD is fixed at build time (default: "npm start"), but
@@ -752,6 +781,26 @@ NODE_SHELL=$(echo "$NODE_PASSWD" | cut -d: -f7)
 env HOME="${NODE_HOME:-/home/node}" SHELL="${NODE_SHELL:-/bin/sh}" USER=node LOGNAME=node \
   setsid setpriv --reuid=node --regid=node --init-groups "${RUN_ARGS[@]}" &
 APP_PID=$!
+reset_runner_environment
+
+# Create the readiness marker once the app accepts a connection on 8080. The
+# loading server is already stopped here, so an accepted connection is the app's.
+# The probe uses shell builtins only (bash /dev/tcp). An existing entry at the
+# marker path is removed, not written through: rm comes from the startup PATH and
+# noclobber makes the create fail if something has reappeared there.
+(
+  while kill -0 "$APP_PID" 2>/dev/null; do
+    if (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null || (exec 3<>/dev/tcp/localhost/8080) 2>/dev/null; then
+      rm -f "$OSC_RUNNER_READY_MARKER"
+      set -C
+      : > "$OSC_RUNNER_READY_MARKER"
+      echo "Application accepts connections on port 8080"
+      exit 0
+    fi
+    sleep 0.5 2>/dev/null || sleep 1
+  done
+) &
+READY_PID=$!
 
 # A trapped signal interrupts `wait` (status > 128) while the app is still
 # running; wait again until the process is really gone.
@@ -761,6 +810,12 @@ while true; do
   APP_EXIT=$?
   kill -0 "$APP_PID" 2>/dev/null || break
 done
+
+# The app is gone: stop the watcher before removing the marker so it cannot
+# recreate it, and never leave it behind for the error page.
+kill "$READY_PID" 2>/dev/null
+wait "$READY_PID" 2>/dev/null
+rm -f "$OSC_RUNNER_READY_MARKER"
 
 if [ "$SHUTDOWN" = "1" ]; then
   # Give leftover members of the app's process group (a server that outlived
@@ -775,5 +830,5 @@ fi
 
 if [ $APP_EXIT -ne 0 ]; then
   echo "Application exited with code $APP_EXIT"
-  exec node /runner/loading-server.js error-page.html failed
+  OSC_COMMIT_INFO_VISIBILITY="$OSC_COMMIT_INFO_VISIBILITY" exec node /runner/loading-server.js error-page.html failed
 fi
